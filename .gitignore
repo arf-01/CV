@@ -3,7 +3,12 @@ venv/
 __pycache__/
 *.pyc
 .ipynb_checkpoints/
-data/
+data/*
+!data/trashnet_split/
+data/trashnet_split/*
+!data/trashnet_split/train_ds/
+!data/trashnet_split/train_ds.dvc
+!data/trashnet_split/.gitignore
 checkpoints/
 lightning_logs/
 *.pth
