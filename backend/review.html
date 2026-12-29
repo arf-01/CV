@@ -1,0 +1,802 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>WasteX — Capture Review, Fill Level & Model Approval</title>
+  <style>
+    :root {
+      --bg: #0f1419;
+      --panel: #171f27;
+      --card: #1e2732;
+      --border: #2c3846;
+      --text: #e6edf3;
+      --muted: #8b98a5;
+      --accent: #38bdf8;
+      --green: #22c55e;
+      --amber: #f59e0b;
+      --red: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; padding: 20px; background: var(--bg); color: var(--text);
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    }
+    h1, h2 { margin: 0 0 10px 0; font-weight: 600; }
+    h1 { font-size: 1.35rem; }
+    h2 { font-size: 1.0rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    .topbar, .panel {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+      padding: 14px 16px; margin-bottom: 16px;
+    }
+    .topbar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; }
+    .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+    .badge {
+      display: inline-block; padding: 3px 9px; border-radius: 999px; font-size: 0.78rem;
+      font-weight: 600; background: #24303e; color: var(--text);
+    }
+    .badge.ok { background: rgba(34,197,94,0.18); color: #86efac; }
+    .badge.warn { background: rgba(245,158,11,0.18); color: #fcd34d; }
+    .badge.err { background: rgba(239,68,68,0.18); color: #fca5a5; }
+    .bins-grid {
+      display: grid; grid-template-columns: repeat(auto-fill, minmax(175px, 1fr)); gap: 10px;
+    }
+    .bin-card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 10px;
+    }
+    .bin-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; font-weight: 600; font-size: 0.9rem; }
+    .bar-wrap { height: 7px; background: #10161d; border-radius: 4px; overflow: hidden; margin: 6px 0; }
+    .bar-fill { height: 100%; background: var(--green); transition: width 0.2s; }
+    .bar-fill.warn { background: var(--amber); }
+    .bar-fill.full { background: var(--red); }
+    .captures-grid {
+      display: grid; grid-template-columns: repeat(auto-fill, minmax(270px, 1fr)); gap: 14px;
+    }
+    .cap-card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 10px; overflow: hidden;
+      display: flex; flex-direction: column;
+    }
+    .cap-img { width: 100%; aspect-ratio: 1 / 1; object-fit: cover; background: #0a0e13; display: block; }
+    .cap-body { padding: 12px; display: flex; flex-direction: column; gap: 8px; }
+    .cls-btns { display: flex; flex-wrap: wrap; gap: 5px; }
+    button, select, input {
+      background: #232d39; color: var(--text); border: 1px solid var(--border);
+      border-radius: 6px; padding: 6px 10px; font-size: 0.82rem;
+    }
+    button { cursor: pointer; font-weight: 500; }
+    button:hover { border-color: var(--accent); }
+    button.primary { background: #0284c7; border-color: #0ea5e9; color: #fff; }
+    button.confirm { background: #15803d; border-color: #22c55e; color: #fff; }
+    button.danger { background: #7f1d1d; border-color: #ef4444; color: #fecaca; }
+    button.mini { padding: 4px 7px; font-size: 0.75rem; }
+    .muted { color: var(--muted); font-size: 0.8rem; }
+    #toast {
+      position: fixed; right: 20px; bottom: 20px; background: #1d2836; border: 1px solid var(--accent);
+      padding: 10px 14px; border-radius: 8px; display: none; z-index: 50; font-size: 0.85rem;
+    }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <div>
+      <h1>WasteX Review, Fill Levels & Pi Model Approval</h1>
+      <div class="muted" id="healthLine">Loading status...</div>
+    </div>
+    <div class="row">
+      <label class="muted" style="display: flex; align-items: center; gap: 4px; cursor: pointer;">
+        <input type="checkbox" id="soundAlerts" checked /> Sound Alerts
+      </label>
+      <label class="muted" style="display: flex; align-items: center; gap: 4px; cursor: pointer;">
+        <input type="checkbox" id="autoRefresh" checked /> Auto-refresh (3s)
+      </label>
+      <a href="/docs" style="color: var(--accent); font-size: 0.85rem;">API Docs (/docs)</a>
+      <button onclick="refreshAll()">Refresh</button>
+    </div>
+  </div>
+
+  <div class="panel" id="alertsPanel" style="display: none; border-color: var(--danger); background: #22141a;">
+    <div class="row" style="justify-content: space-between; margin-bottom: 8px;">
+      <h2 style="margin: 0; color: #fca5a5;" id="alertsTitle">Active Alerts</h2>
+      <button class="mini" onclick="ackAllAlerts()">Dismiss All</button>
+    </div>
+    <div id="alertsList" style="display: flex; flex-direction: column; gap: 6px;"></div>
+  </div>
+
+  <div class="panel">
+    <h2>Raspberry Pi Live Status</h2>
+    <div class="row" style="justify-content: space-between;">
+      <div id="piStatusBox" class="row" style="gap: 8px;">
+        <span class="badge">Checking Pi status...</span>
+      </div>
+      <button onclick="loadDeviceStatus(true)">Check Pi Status</button>
+    </div>
+    <div class="muted" id="piMetricsLine" style="margin-top: 8px;">Waiting for Pi heartbeat...</div>
+  </div>
+
+  <div class="panel">
+    <h2>Model Deployment Gate (Pi Auto-Pull Requires Approval)</h2>
+    <div class="row" style="justify-content: space-between;">
+      <div id="modelStatusBox" class="muted">Checking candidate & approved models...</div>
+      <div class="row">
+        <button id="btnRollbackModel" style="display: none;" onclick="rollbackModel()">Rollback</button>
+        <button class="primary" onclick="approveModel()">Approve Candidate Model for Pi</button>
+      </div>
+    </div>
+    <div class="muted" id="alHistoryBox" style="margin-top: 8px; font-size: 0.8rem;"></div>
+    <div class="row" style="margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border); gap: 8px;">
+      <label class="muted" style="display: flex; align-items: center; gap: 4px; cursor: pointer;">
+        <input type="checkbox" id="oodEnabled" /> OOD Gate
+      </label>
+      <label class="muted">E_th <input id="oodEThresh" type="number" step="0.05" style="width: 78px;" /></label>
+      <label class="muted">Min Conf <input id="oodMinConf" type="number" step="0.05" min="0" max="1" style="width: 68px;" /></label>
+      <label class="muted">Min Margin <input id="oodMinMargin" type="number" step="0.05" min="0" max="1" style="width: 68px;" /></label>
+      <button onclick="saveOodConfig()">Save OOD Gate</button>
+    </div>
+  </div>
+
+  <div class="panel">
+    <h2>Active Learning Pipeline &amp; Replay Fine-Tuning</h2>
+    <div class="row" style="justify-content: space-between; margin-bottom: 8px;">
+      <div id="alSummaryBox" class="muted">Loading Active Learning status...</div>
+      <div class="row">
+        <label class="muted" style="display: flex; align-items: center; gap: 4px; cursor: pointer;">
+          Auto-retrain:
+          <select id="autoRetrainThresh" onchange="saveAlSettings()">
+            <option value="0">Off (manual)</option>
+            <option value="8">&ge; 8 exported</option>
+            <option value="15">&ge; 15 exported</option>
+            <option value="25">&ge; 25 exported</option>
+          </select>
+        </label>
+        <label class="muted" style="display: flex; align-items: center; gap: 4px; cursor: pointer;">
+          <input type="checkbox" id="dvcSnapshot" onchange="saveAlSettings()" /> DVC Backup
+        </label>
+        <label class="muted" style="display: flex; align-items: center; gap: 4px; cursor: pointer;">
+          <input type="checkbox" id="forceRetrain" /> Force if 0 new
+        </label>
+        <button class="primary" id="btnReplayRetrain" onclick="startRetrain('replay')">Run AL Replay Fine-Tune (~15m)</button>
+        <button id="btnFullRetrain" onclick="startRetrain('full')">Full Rebuild (25 ep)</button>
+      </div>
+    </div>
+    <div id="retrainStatusBox" class="row" style="gap: 8px; margin-bottom: 6px;">
+      <span class="badge">Idle</span>
+    </div>
+    <pre id="retrainLogBox" class="muted" style="display: none; background: #0b1220; border: 1px solid var(--border); border-radius: 6px; padding: 8px; max-height: 140px; overflow-y: auto; font-size: 0.78rem; margin: 6px 0 0;"></pre>
+  </div>
+
+  <div class="panel">
+    <h2>Bin Fill Levels</h2>
+    <div class="bins-grid" id="binsGrid"></div>
+  </div>
+
+  <div class="panel">
+    <div class="row" style="justify-content: space-between; margin-bottom: 12px;">
+      <div class="row">
+        <label class="muted">Status
+          <select id="fStatus" onchange="loadCaptures()">
+            <option value="pending" selected>pending</option>
+            <option value="approved">approved</option>
+            <option value="rejected">rejected</option>
+            <option value="exported">exported</option>
+            <option value="">all</option>
+          </select>
+        </label>
+        <label class="muted">Class
+          <select id="fClass" onchange="loadCaptures()">
+            <option value="">all</option>
+          </select>
+        </label>
+        <label class="muted">Max Conf
+          <select id="fMaxConf" onchange="loadCaptures()">
+            <option value="" selected>any (100%)</option>
+            <option value="0.90">&le; 90%</option>
+            <option value="0.75">&le; 75% (uncertain)</option>
+            <option value="0.60">&le; 60%</option>
+          </select>
+        </label>
+        <label class="muted">Flag
+          <select id="fOodFlag" onchange="loadCaptures()">
+            <option value="">all</option>
+            <option value="ood">OOD only</option>
+            <option value="uncertain">OOD / Uncertain</option>
+          </select>
+        </label>
+        <label class="muted">Order
+          <select id="fOrder" onchange="loadCaptures()">
+            <option value="lowest_confidence">Lowest confidence first</option>
+            <option value="newest" selected>Newest first</option>
+          </select>
+        </label>
+        <label class="muted">Route to
+          <select id="reviewTargetSplit" title="Default train_ds keeps val/test locked; use val_ds/test_ds only for new unseen holdout objects">
+            <option value="train_ds" selected>train_ds (default)</option>
+            <option value="val_ds">val_ds (holdout)</option>
+            <option value="test_ds">test_ds (holdout)</option>
+          </select>
+        </label>
+        <label class="muted">Group
+          <input id="reviewItemGroup" type="text" placeholder="optional object id" style="background: #0f172a; color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 4px 8px; width: 130px; font-size: 0.85rem;" />
+        </label>
+      </div>
+      <div class="row">
+        <button onclick="batchApproveHighConf()">Approve High-Conf (&ge; 90%)</button>
+        <button class="confirm" onclick="exportApproved()">Export Approved to Active Learning</button>
+      </div>
+    </div>
+    <div class="muted" id="captureSummary" style="margin-bottom: 10px;"></div>
+    <div class="captures-grid" id="capturesGrid"></div>
+  </div>
+
+  <div id="toast"></div>
+
+  <script>
+    let CLASS_NAMES = [];
+    let LAST_MAX_ALERT_ID = 0;
+
+    function playAlertBeep() {
+      if (!document.getElementById("soundAlerts")?.checked) return;
+      try {
+        const Ctx = window.AudioContext || window.webkitAudioContext;
+        if (!Ctx) return;
+        const ctx = new Ctx();
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = "sine";
+        osc.frequency.value = 880;
+        gain.gain.value = 0.08;
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start();
+        setTimeout(() => { osc.stop(); ctx.close().catch(() => {}); }, 220);
+      } catch (_) {}
+    }
+
+    async function loadNotifications() {
+      try {
+        const res = await api("/api/notifications?only_unread=true");
+        const panel = document.getElementById("alertsPanel");
+        const list = document.getElementById("alertsList");
+        const title = document.getElementById("alertsTitle");
+        const items = res.items || [];
+        if (items.length === 0) {
+          panel.style.display = "none";
+          list.textContent = "";
+          return;
+        }
+        const maxId = Math.max(...items.map(n => n.id || 0));
+        if (LAST_MAX_ALERT_ID > 0 && maxId > LAST_MAX_ALERT_ID) {
+          playAlertBeep();
+        }
+        LAST_MAX_ALERT_ID = Math.max(LAST_MAX_ALERT_ID, maxId);
+
+        panel.style.display = "block";
+        title.textContent = `Active Alerts (${items.length})`;
+        list.textContent = "";
+        for (const n of items) {
+          const row = document.createElement("div");
+          row.className = "row";
+          row.style.justifyContent = "space-between";
+          row.style.background = "rgba(15, 23, 42, 0.65)";
+          row.style.padding = "6px 10px";
+          row.style.borderRadius = "6px";
+
+          const left = document.createElement("div");
+          left.className = "row";
+          const b = document.createElement("span");
+          b.className = "badge " + (n.severity === "critical" ? "err" : "warn");
+          b.textContent = n.kind.toUpperCase();
+          const txt = document.createElement("span");
+          txt.textContent = `${n.title}: ${n.message}`;
+          left.append(b, txt);
+
+          const ackBtn = document.createElement("button");
+          ackBtn.className = "mini";
+          ackBtn.textContent = "Ack";
+          ackBtn.onclick = async () => {
+            await api(`/api/notifications/${n.id}/ack`, { method: "POST" });
+            await loadNotifications();
+          };
+          row.append(left, ackBtn);
+          list.appendChild(row);
+        }
+      } catch (_) {}
+    }
+
+    async function ackAllAlerts() {
+      await api("/api/notifications/ack-all", { method: "POST" });
+      await loadNotifications();
+    }
+
+    function toast(msg) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.style.display = "block";
+      clearTimeout(window._toastT);
+      window._toastT = setTimeout(() => { el.style.display = "none"; }, 3200);
+    }
+
+    async function api(url, opts = {}) {
+      const res = await fetch(url, opts);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      return data;
+    }
+
+    async function loadHealth() {
+      const h = await api("/api/health");
+      CLASS_NAMES = h.classes || [];
+      document.getElementById("healthLine").textContent =
+        `Total captures: ${h.total_captures} | Pending review: ${h.pending_review} | Classes: ${CLASS_NAMES.join(", ")}`;
+      const fClass = document.getElementById("fClass");
+      if (fClass.options.length <= 1) {
+        for (const c of CLASS_NAMES) {
+          const opt = document.createElement("option");
+          opt.value = c; opt.textContent = c;
+          fClass.appendChild(opt);
+        }
+      }
+    }
+
+    async function loadDeviceStatus(showToast = false) {
+      try {
+        const res = await api("/api/device/status");
+        const box = document.getElementById("piStatusBox");
+        const line = document.getElementById("piMetricsLine");
+        box.textContent = "";
+
+        if (!res.devices || res.devices.length === 0) {
+          const b = document.createElement("span");
+          b.className = "badge warn";
+          b.textContent = "NO HEARTBEAT YET";
+          box.appendChild(b);
+          line.textContent = "Pi has not reported live status yet (power on Pi or restart capture service).";
+          if (showToast) toast("No Pi heartbeat received yet");
+          return;
+        }
+
+        const d = res.devices[0];
+        const stBadge = document.createElement("span");
+        let cls = "badge warn";
+        if (!d.online) cls = "badge err";
+        else if (d.state === "IDLE_READY") cls = "badge ok";
+        stBadge.className = cls;
+        stBadge.textContent = `${d.device_id}: ${d.online ? d.state : "OFFLINE (" + d.state + ")"}`;
+
+        const det = document.createElement("span");
+        det.textContent = d.detail || "-";
+        box.append(stBadge, det);
+
+        const m = d.metrics || {};
+        const metricParts = Object.entries(m).map(([k, v]) => `${k}=${v}`);
+        const parts = [
+          `Last update: ${d.age_seconds}s ago`,
+          d.model_version ? `Model: ${d.model_version}` : null,
+          d.last_event ? `Last event: ${d.last_event}` : null,
+          metricParts.length ? `Sensors: ${metricParts.join(", ")}` : null,
+        ].filter(Boolean);
+        line.textContent = parts.join(" | ");
+        if (showToast) toast(`Pi status refreshed (${d.state}, ${d.age_seconds}s ago)`);
+      } catch (e) {
+        if (showToast) toast(`Pi status check failed: ${e.message}`);
+      }
+    }
+
+    async function loadModelStatus() {
+      const s = await api("/api/model/status");
+      const box = document.getElementById("modelStatusBox");
+      box.textContent = "";
+      const cand = s.candidate;
+      const app = s.approved;
+      const candText = cand.exists
+        ? `Candidate models/model.pt2 (${cand.size_mb} MB, sha256=${cand.sha256.slice(0,12)}..., run=${cand.mlflow_run_id || "n/a"})`
+        : "No candidate models/model.pt2 found";
+      const appText = app.approved
+        ? `Approved for Pi: v=${app.version} (sha256=${app.sha256.slice(0,12)}..., approved=${app.approved_at})${app.is_up_to_date ? " [MATCHES CANDIDATE]" : " [CANDIDATE IS NEWER]"}`
+        : "No model approved for Pi yet";
+
+      const p1 = document.createElement("div");
+      p1.textContent = candText;
+      const p2 = document.createElement("div");
+      p2.textContent = appText;
+      p2.className = app.approved ? "badge ok" : "badge warn";
+      p2.style.marginTop = "4px";
+      box.appendChild(p1);
+      box.appendChild(p2);
+
+      const activeOod = (app && app.ood) || (cand && cand.ood);
+      if (activeOod) {
+        const oodBadge = document.createElement("div");
+        oodBadge.className = activeOod.enabled ? "badge ok" : "badge warn";
+        oodBadge.style.marginTop = "6px";
+        oodBadge.textContent = activeOod.enabled
+          ? `OOD Gate ON (${activeOod.mode || "energy+margin"}): E > ${activeOod.energy_threshold} -> ${activeOod.action} | conf < ${(activeOod.min_confidence * 100).toFixed(0)}% or margin < ${(activeOod.min_margin * 100).toFixed(0)}% -> ${activeOod.uncertain_action || "hold_and_notify"}`
+          : `OOD Gate OFF (E_th=${activeOod.energy_threshold ?? "n/a"})`;
+        box.appendChild(oodBadge);
+        const enEl = document.getElementById("oodEnabled");
+        const etEl = document.getElementById("oodEThresh");
+        const mcEl = document.getElementById("oodMinConf");
+        const mmEl = document.getElementById("oodMinMargin");
+        if (enEl && document.activeElement !== enEl) enEl.checked = !!activeOod.enabled;
+        if (etEl && document.activeElement !== etEl && activeOod.energy_threshold !== null && activeOod.energy_threshold !== undefined) etEl.value = activeOod.energy_threshold;
+        if (mcEl && document.activeElement !== mcEl && activeOod.min_confidence !== undefined) mcEl.value = activeOod.min_confidence;
+        if (mmEl && document.activeElement !== mmEl && activeOod.min_margin !== undefined) mmEl.value = activeOod.min_margin;
+      }
+
+      if (s.candidate_report) {
+        const cr = s.candidate_report;
+        const bt = (cr.baseline && cr.baseline.test) || {};
+        const ct = (cr.candidate && cr.candidate.test) || {};
+        const bPi = bt.by_source && bt.by_source.PiPan ? `${(bt.by_source.PiPan.acc * 100).toFixed(1)}%` : "n/a";
+        const cPi = ct.by_source && ct.by_source.PiPan ? `${(ct.by_source.PiPan.acc * 100).toFixed(1)}%` : "n/a";
+        const rep = document.createElement("div");
+        rep.className = cr.gate_passed ? "badge ok" : "badge warn";
+        rep.style.marginTop = "6px";
+        rep.textContent =
+          `Last AL (${cr.mode}, gate=${cr.gate_passed ? "PASS" : "CHECK"}): ` +
+          `Test Acc ${(bt.acc * 100).toFixed(1)}% -> ${(ct.acc * 100).toFixed(1)}% | ` +
+          `Macro-F1 ${(bt.macro_f1 * 100).toFixed(1)}% -> ${(ct.macro_f1 * 100).toFixed(1)}% | ` +
+          `PiPan ${bPi} -> ${cPi}`;
+        box.appendChild(rep);
+      }
+
+      const rbBtn = document.getElementById("btnRollbackModel");
+      if (rbBtn) {
+        if (s.has_rollback) {
+          rbBtn.style.display = "inline-block";
+          rbBtn.textContent = `Rollback (${s.rollback_version || "prev"})`;
+        } else {
+          rbBtn.style.display = "none";
+        }
+      }
+
+      const hBox = document.getElementById("alHistoryBox");
+      const hist = Array.isArray(s.al_history) ? s.al_history : [];
+      if (hBox) {
+        hBox.textContent = hist.length
+          ? "Recent AL Runs: " + hist.slice(-4).reverse().map(
+              h => `${h.version} (+${h.new_train} train: Test ${(h.cand_test_acc * 100).toFixed(1)}%, PiPan ${(h.cand_pipan_acc * 100).toFixed(1)}%, ${h.gate_passed ? "PASS" : "CHECK"})`
+            ).join(" | ")
+          : "";
+      }
+    }
+
+    async function loadAlSummary() {
+      const a = await api("/api/active-learning/summary");
+      const c = a.counts_by_status || {};
+      const trainPi = Object.entries(a.train_pi_counts || {}).map(([k, v]) => `${k}:${v}`).join(", ");
+      const readyN = a.ready_new_total || 0;
+      const minRec = a.min_recommended || 8;
+      const readyTag = readyN >= minRec ? `[READY: ${readyN} >= ${minRec}]` : `[Collecting ${readyN}/${minRec}]`;
+      const holdTxt = a.unsynced_holdout_total ? ` | Holdout unsynced: ${a.unsynced_holdout_total}` : "";
+      const box = document.getElementById("alSummaryBox");
+      box.textContent =
+        `${readyTag} Pending: ${c.pending || 0} | Approved: ${c.approved || 0} | Exported: ${c.exported || 0} ` +
+        `| New unsynced: ${a.unsynced_al_total || 0}${holdTxt} | PiPan train_ds: [${trainPi}]`;
+
+      const sett = a.settings || {};
+      const threshSel = document.getElementById("autoRetrainThresh");
+      const dvcCb = document.getElementById("dvcSnapshot");
+      if (threshSel && document.activeElement !== threshSel) {
+        threshSel.value = String(sett.auto_retrain_threshold || 0);
+      }
+      if (dvcCb && document.activeElement !== dvcCb) {
+        dvcCb.checked = !!sett.dvc_snapshot;
+      }
+    }
+
+    async function saveAlSettings() {
+      const thresh = parseInt(document.getElementById("autoRetrainThresh")?.value || "0", 10);
+      const dvc = !!document.getElementById("dvcSnapshot")?.checked;
+      await api("/api/active-learning/settings", {
+        method: "PUT",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({ auto_retrain_threshold: thresh, dvc_snapshot: dvc })
+      });
+      toast(`Saved AL settings (auto-retrain=${thresh || "off"}, DVC=${dvc ? "on" : "off"})`);
+    }
+
+    async function loadRetrainStatus() {
+      const r = await api("/api/active-learning/retrain/status");
+      const st = r.status || {};
+      const box = document.getElementById("retrainStatusBox");
+      const logBox = document.getElementById("retrainLogBox");
+      const btnReplay = document.getElementById("btnReplayRetrain");
+      const btnFull = document.getElementById("btnFullRetrain");
+      if (btnReplay) btnReplay.disabled = !!r.is_running;
+      if (btnFull) btnFull.disabled = !!r.is_running;
+
+      box.textContent = "";
+      const badge = document.createElement("span");
+      const state = st.state || "idle";
+      badge.className = "badge " + (r.is_running ? "warn" : (state === "completed" ? "ok" : (state === "failed" ? "err" : "")));
+      badge.textContent = r.is_running ? `RUNNING (${st.mode || "replay"})` : state.toUpperCase();
+
+      const det = document.createElement("span");
+      det.className = "muted";
+      if (r.is_running && st.current_epoch) {
+        const m = st.latest_epoch_metrics || {};
+        det.textContent = `Epoch ${st.current_epoch}/${st.total_epochs} | val_acc=${m.val_acc ?? "-"} | val_macro_f1=${m.val_macro_f1 ?? "-"} | val_loss=${m.val_loss ?? "-"}`;
+      } else if (state === "completed" && st.report) {
+        const rep = st.report;
+        det.textContent = `Finished in ${rep.train_minutes} min | run=${rep.mlflow_run_id.slice(0, 8)} | gate=${rep.gate_passed ? "PASS" : "CHECK"} | test_macro_f1=${rep.candidate.test.macro_f1}`;
+      } else if (state === "failed") {
+        det.textContent = `Error: ${st.error || "check retrain.log"}`;
+      } else {
+        det.textContent = st.phase ? `Phase: ${st.phase}` : "Ready — review & approve captures below, then click Run AL Replay Fine-Tune.";
+      }
+      box.append(badge, det);
+
+      if (r.log_tail) {
+        logBox.style.display = "block";
+        logBox.textContent = r.log_tail;
+        logBox.scrollTop = logBox.scrollHeight;
+      } else {
+        logBox.style.display = "none";
+      }
+    }
+
+    async function startRetrain(mode) {
+      const force = !!document.getElementById("forceRetrain")?.checked;
+      const dvc = !!document.getElementById("dvcSnapshot")?.checked;
+      try {
+        const res = await api("/api/active-learning/retrain", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({ mode, force, dvc_snapshot: dvc })
+        });
+        toast(`Started AL ${res.mode} retrain (pid=${res.pid}, exported=${res.exported_now})`);
+        await Promise.all([loadAlSummary(), loadRetrainStatus()]);
+      } catch (e) {
+        toast(`Retrain not started: ${e.message}`);
+      }
+    }
+
+    async function approveModel() {
+      try {
+        const res = await api("/api/model/approve", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({})
+        });
+        toast(`Approved model v=${res.approved.version} for Pi auto-pull`);
+        await loadModelStatus();
+      } catch (e) { toast(`Approve failed: ${e.message}`); }
+    }
+
+    async function saveOodConfig() {
+      const enabled = !!document.getElementById("oodEnabled")?.checked;
+      const eVal = parseFloat(document.getElementById("oodEThresh")?.value || "");
+      const minConf = parseFloat(document.getElementById("oodMinConf")?.value || "0.60");
+      const minMargin = parseFloat(document.getElementById("oodMinMargin")?.value || "0.25");
+      try {
+        await api("/api/model/ood", {
+          method: "PUT",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({
+            enabled,
+            energy_threshold: Number.isFinite(eVal) ? eVal : null,
+            min_confidence: Number.isFinite(minConf) ? minConf : 0.60,
+            min_margin: Number.isFinite(minMargin) ? minMargin : 0.25,
+            action: "hold_and_notify",
+            apply_to_approved: true
+          })
+        });
+        toast(`Saved OOD Gate (enabled=${enabled}, E_th=${Number.isFinite(eVal) ? eVal : "keep"})`);
+        await loadModelStatus();
+      } catch (e) { toast(`OOD update failed: ${e.message}`); }
+    }
+
+    async function rollbackModel() {
+      try {
+        const res = await api("/api/model/rollback", { method: "POST" });
+        toast(`Rolled back Pi model to v=${res.approved.version}`);
+        await loadModelStatus();
+      } catch (e) { toast(`Rollback failed: ${e.message}`); }
+    }
+
+    async function loadBins() {
+      const data = await api("/api/bins");
+      const grid = document.getElementById("binsGrid");
+      grid.textContent = "";
+      const hiddenLegacy = new Set(["glass", "cardboard", "vegetation"]);
+      const visibleBins = (data.bins || []).filter(
+        b => !hiddenLegacy.has(b.bin_name) && (CLASS_NAMES.includes(b.bin_name) || b.bin_name === "unknown")
+      );
+      for (const b of visibleBins) {
+        const card = document.createElement("div");
+        card.className = "bin-card";
+
+        const head = document.createElement("div");
+        head.className = "bin-head";
+        const nameSpan = document.createElement("span");
+        nameSpan.textContent = b.bin_name;
+        const pctSpan = document.createElement("span");
+        pctSpan.textContent = `${b.current_count}/${b.capacity} (${b.fill_pct}%)`;
+        pctSpan.className = b.is_full ? "badge err" : (b.is_near_full ? "badge warn" : "badge");
+        head.append(nameSpan, pctSpan);
+
+        const barWrap = document.createElement("div");
+        barWrap.className = "bar-wrap";
+        const fill = document.createElement("div");
+        fill.className = "bar-fill" + (b.is_full ? " full" : (b.is_near_full ? " warn" : ""));
+        fill.style.width = `${Math.min(100, b.fill_pct)}%`;
+        barWrap.appendChild(fill);
+
+        const foot = document.createElement("div");
+        foot.className = "row";
+        foot.style.justifyContent = "space-between";
+        const tot = document.createElement("span");
+        tot.className = "muted";
+        tot.textContent = `Lifetime: ${b.total_count}`;
+        const btn = document.createElement("button");
+        btn.className = "mini";
+        btn.textContent = "Empty";
+        btn.onclick = async () => {
+          await api(`/api/bins/${encodeURIComponent(b.bin_name)}/empty`, { method: "POST" });
+          toast(`Emptied bin '${b.bin_name}'`);
+          await loadBins();
+        };
+        foot.append(tot, btn);
+        card.append(head, barWrap, foot);
+        grid.appendChild(card);
+      }
+    }
+
+    async function loadCaptures() {
+      const params = new URLSearchParams();
+      const status = document.getElementById("fStatus").value;
+      const cls = document.getElementById("fClass").value;
+      const maxConf = document.getElementById("fMaxConf").value;
+      const flag = document.getElementById("fOodFlag")?.value || "";
+      const order = document.getElementById("fOrder").value;
+      if (status) params.set("review_status", status);
+      if (cls) params.set("predicted_class", cls);
+      if (maxConf) params.set("max_confidence", maxConf);
+      if (flag === "ood") params.set("only_ood", "true");
+      if (flag === "uncertain") params.set("only_uncertain", "true");
+      params.set("order", order);
+      params.set("limit", "60");
+
+      const data = await api(`/api/captures?${params.toString()}`);
+      document.getElementById("captureSummary").textContent =
+        `Showing ${data.items.length} of ${data.total} matching capture(s).`;
+
+      const grid = document.getElementById("capturesGrid");
+      grid.textContent = "";
+      for (const item of data.items) {
+        const card = document.createElement("div");
+        card.className = "cap-card";
+
+        const img = document.createElement("img");
+        img.className = "cap-img";
+        img.loading = "lazy";
+        img.src = item.image_url;
+        img.alt = `Capture ${item.id}`;
+
+        const body = document.createElement("div");
+        body.className = "cap-body";
+
+        const metaRow = document.createElement("div");
+        metaRow.className = "row";
+        metaRow.style.justifyContent = "space-between";
+        const predBadge = document.createElement("span");
+        const confPct = (item.confidence * 100).toFixed(1);
+        predBadge.className = "badge " + (item.confidence >= 0.85 ? "ok" : (item.confidence >= 0.60 ? "warn" : "err"));
+        predBadge.textContent = `${item.predicted_class} · ${confPct}%`;
+        const stBadge = document.createElement("span");
+        stBadge.className = item.is_ood ? "badge err" : (item.is_uncertain ? "badge warn" : "badge");
+        const splitTag = item.target_split && item.target_split !== "train_ds" ? ` [${item.target_split}]` : "";
+        const oodTag = item.is_ood ? ` [OOD${item.ood_score !== null ? " E=" + item.ood_score.toFixed(2) : ""}]` : (item.is_uncertain ? " [UNCERTAIN]" : "");
+        stBadge.textContent = (item.reviewed_label ? `${item.review_status}: ${item.reviewed_label}` : item.review_status) + splitTag + oodTag;
+        metaRow.append(predBadge, stBadge);
+
+        const sub = document.createElement("div");
+        sub.className = "muted";
+        const margTxt = item.margin !== null ? `margin ${(item.margin * 100).toFixed(1)}%` : "no margin";
+        const eTxt = item.ood_score !== null ? ` | E=${item.ood_score.toFixed(2)}` : "";
+        sub.textContent = `#${item.id} | ${margTxt}${eTxt} | ${item.captured_at}`;
+
+        const btns = document.createElement("div");
+        btns.className = "cls-btns";
+
+        if (CLASS_NAMES.includes(item.predicted_class)) {
+          const okBtn = document.createElement("button");
+          okBtn.className = "mini confirm";
+          okBtn.textContent = `✓ ${item.predicted_class}`;
+          okBtn.onclick = () => submitReview(item.id, item.predicted_class, "approved");
+          btns.appendChild(okBtn);
+        }
+
+        for (const c of CLASS_NAMES) {
+          if (c === item.predicted_class) continue;
+          const b = document.createElement("button");
+          b.className = "mini";
+          b.textContent = c;
+          b.onclick = () => submitReview(item.id, c, "approved");
+          btns.appendChild(b);
+        }
+
+        const rejBtn = document.createElement("button");
+        rejBtn.className = "mini danger";
+        rejBtn.textContent = (item.is_ood || item.predicted_class === "unknown") ? "✕ Confirm OOD (Reject)" : "✕ Reject";
+        rejBtn.onclick = () => submitReview(item.id, item.predicted_class, "rejected");
+        btns.appendChild(rejBtn);
+
+        const delBtn = document.createElement("button");
+        delBtn.className = "mini danger";
+        delBtn.textContent = "Delete";
+        delBtn.onclick = () => deleteCapture(item.id);
+        btns.appendChild(delBtn);
+
+        body.append(metaRow, sub, btns);
+        card.append(img, body);
+        grid.appendChild(card);
+      }
+    }
+
+    async function deleteCapture(id) {
+      await api(`/api/captures/${id}`, { method: "DELETE" });
+      toast(`Deleted capture #${id}`);
+      await Promise.all([loadHealth(), loadBins(), loadCaptures()]);
+    }
+
+    async function submitReview(id, label, status) {
+      const targetSplit = document.getElementById("reviewTargetSplit")?.value || "train_ds";
+      const itemGroup = document.getElementById("reviewItemGroup")?.value?.trim() || null;
+      await api(`/api/captures/${id}/review`, {
+        method: "PATCH",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({
+          reviewed_label: label,
+          review_status: status,
+          target_split: targetSplit,
+          item_group: itemGroup
+        })
+      });
+      toast(`Capture #${id} -> ${status} (${label}, ${targetSplit})`);
+      await Promise.all([loadHealth(), loadAlSummary(), loadCaptures()]);
+    }
+
+    async function batchApproveHighConf() {
+      const res = await api("/api/captures/batch-approve", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({ min_confidence: 0.90 })
+      });
+      toast(`Batch-approved ${res.approved_count} high-confidence (>= 90%) pending capture(s)`);
+      await Promise.all([loadHealth(), loadAlSummary(), loadCaptures()]);
+    }
+
+    async function exportApproved() {
+      const res = await api("/api/active-learning/export", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({})
+      });
+      const autoMsg = res.auto_triggered ? ` | Auto-retrain started (pid=${res.auto_triggered.pid})` : "";
+      toast(`Exported ${res.exported_total} approved capture(s)${autoMsg}`);
+      await Promise.all([loadHealth(), loadAlSummary(), loadRetrainStatus(), loadCaptures()]);
+    }
+
+    async function refreshAll() {
+      await loadHealth();
+      await Promise.all([loadNotifications(), loadDeviceStatus(), loadModelStatus(), loadAlSummary(), loadRetrainStatus(), loadBins(), loadCaptures()]);
+    }
+
+    refreshAll();
+    setInterval(() => {
+      const box = document.getElementById("autoRefresh");
+      if (box && box.checked && !document.hidden) {
+        loadDeviceStatus().catch(() => {});
+        loadNotifications().catch(() => {});
+      }
+    }, 1500);
+    setInterval(() => {
+      const box = document.getElementById("autoRefresh");
+      if (box && box.checked && !document.hidden) {
+        refreshAll().catch(() => {});
+      }
+    }, 4500);
+  </script>
+</body>
+</html>

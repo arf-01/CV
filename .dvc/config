@@ -1,4 +1,4 @@
 [core]
-    remote = gdrive
-['remote "gdrive"']
-    url = gdrive://1aHWxfpoGmmci50dkZgaVatUqYZvhJYri
+    remote = local_backup
+['remote "local_backup"']
+    url = F:\wastex_dvc_remote

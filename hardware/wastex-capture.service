@@ -1,0 +1,18 @@
+[Unit]
+Description=WasteX Pi Auto Capture & Model Auto-Pull Service
+After=network-online.target sound.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/dhruba/trash_sorter
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/dhruba/trash_sorter/venv/bin/python -u /home/dhruba/trash_sorter/pi_capture.py --mode auto --actuate
+KillSignal=SIGINT
+TimeoutStopSec=15
+StandardOutput=append:/home/dhruba/trash_sorter/capture.log
+StandardError=append:/home/dhruba/trash_sorter/capture.log
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
