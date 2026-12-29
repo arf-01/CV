@@ -57,13 +57,13 @@ Everything trains on CPU with PyTorch Lightning + MLflow tracking ([mlflow.db](m
 | **`v2`** | 25 ep full train (`2,921` images, `46` PiPan) | `95.45%` / `95.99%` | `93.59%` / `93.97%` | `63.64%` | `46` pan photos weren't enough for white-pan lighting |
 | **`v3`** | Added `960` `PanComp` (`u2net` composites on empty pan) | `94.85%` / `95.50%` | `92.87%` / `93.46%` | `72.73%` | First deployed Pi model (`101.5m` train) |
 | **`v4`** | 6 ep Replay AL (`+26` PiPan → `74` total, `1,600` draws/ep) | `94.97%` / `95.61%` | `93.11%` / `93.80%` | **`81.82%`** | `14.1m` train; PiPan val hit `100%`; ECE dropped to `0.0330` |
-| **`v5`** *(live)* | Replay AL (`+26` PiPan → `100` total) + `LogitNorm(0.10)` + non-glass OE | `94.25%` / `94.83%` | **`93.59%` / `94.18%`** | **`81.82%`** | OOD AUROC `0.7969 → 0.8502`; PiPan false-OOD `27.3% → 9.1%` |
+| **`v5`** *(live)* | Replay AL (`+26` PiPan → `100` total) + `LogitNorm(0.10)` + Outlier Exposure | `94.25%` / `94.83%` | **`93.59%` / `94.18%`** | **`81.82%`** | OOD AUROC `0.7969 → 0.8502`; PiPan false-OOD `27.3% → 9.1%` |
 
-### Why `v5` uses `LogitNorm` + Non-Glass Outlier Exposure
+### Why `v5` uses `LogitNorm` + Outlier Exposure
 
 Post-hoc free energy on `v4` caught obvious OOD items, but confident closed-set predictions still slipped through on unfamiliar objects sitting on the white pan (for example a USB charger at `78.9% paper` or cardboard at `42% plastic`), while `RealWaste`-fitted 960-d Mahalanobis over-triggered on unseen Pi waste (`45.5%–63.6%` false-OOD).
 
-In `v5` ([retrain_al.py](scripts/retrain_al.py)), each ID replay batch (`16% PiPan + 24% PanComp + 60% Base`) is paired 1:1 with an unlabeled OOD batch (`50%` `240` non-glass `PanOOD` composites onto `empty_pan_ref.jpg` + `50%` `2,250` raw `RealWaste/TrashNet` non-glass classes — strictly **zero glass** and holding out real Pi OOD drops for evaluation). Optimizing `LogitNorm(tau=0.10)` + Uniform KL (`0.5`) + Energy Hinge (`0.1`) softens overconfident logits, lifting RealWaste OOD AUROC to `0.8502` and cutting unseen `PiPan test` false-OOD 3×.
+In `v5` ([retrain_al.py](scripts/retrain_al.py)), each ID replay batch (`16% PiPan + 24% PanComp + 60% Base`) is paired 1:1 with an unlabeled OOD batch (`50%` `240` `PanOOD` composites onto `empty_pan_ref.jpg` + `50%` `2,250` raw images from `Cardboard`, `Textile Trash`, `Miscellaneous Trash`, `Vegetation`, and `TrashNet` `cardboard`/`trash`, holding out real Pi OOD drops for evaluation). Optimizing `LogitNorm(tau=0.10)` + Uniform KL (`0.5`) + Energy Hinge (`0.1`) softens overconfident logits, lifting RealWaste OOD AUROC to `0.8502` and cutting unseen `PiPan test` false-OOD 3×.
 
 **Current calibrated gate (`p97`, `hold_and_notify`):** `energy_threshold = -1.7336`, `min_confidence = 0.52`, `min_margin = 0.18`. *(One known limitation: objects that look nearly identical to a waste material in RGB — like a dark metallic spiral coil — can still score low energy under logit-only OOD checks.)*
 
@@ -131,8 +131,8 @@ From the UI, approve valid pending captures (`unknown`/OOD captures are blocked 
 # Standard replay fine-tune (~14 min CPU)
 d:\CV\venv\Scripts\python.exe scripts\retrain_al.py --mode replay --epochs 6
 
-# Replay fine-tune with LogitNorm + non-glass Outlier Exposure
-d:\CV\venv\Scripts\python.exe scripts\retrain_al.py --mode replay --epochs 6 --oe-dir data\ood_non_glass --logitnorm-tau 0.10 --oe-weight 0.5 --energy-weight 0.1
+# Replay fine-tune with LogitNorm + Outlier Exposure
+d:\CV\venv\Scripts\python.exe scripts\retrain_al.py --mode replay --epochs 6 --oe-dir <oe_dir> --logitnorm-tau 0.10 --oe-weight 0.5 --energy-weight 0.1
 
 # Recalibrate Energy + Margin gate and inspect PiPan false-OOD rate
 d:\CV\venv\Scripts\python.exe scripts\calibrate_ood.py --tpr-target 0.97 --min-confidence 0.52 --min-margin 0.18 --apply
