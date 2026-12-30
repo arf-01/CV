@@ -18,6 +18,20 @@ LOG_DIR = Path("/home/dhruba/trash_sorter/logs")
 HW_PWM_CHANNEL_BY_PIN = {18: 0, 12: 0, 13: 1, 19: 1}
 
 
+def _pwm_chip_sort_key(chip: Path) -> tuple[int, str]:
+    """Prefer primary SoC PWM controllers before auxiliary PWM devices."""
+    try:
+        uevent = (chip / "device" / "uevent").read_text(encoding="utf-8", errors="ignore").lower()
+        is_soc = 0 if any(k in uevent for k in ("bcm2835", "rp1", "pwm")) else 1
+    except OSError:
+        is_soc = 1
+    return (is_soc, chip.name)
+
+
+def _pwm_channel_writable(chan_dir: Path) -> bool:
+    return all((chan_dir / f).exists() and os.access(chan_dir / f, os.W_OK) for f in ("duty_cycle", "period", "enable"))
+
+
 def _find_hw_pwm_channel(bcm_pin: int) -> Path | None:
     """Return writable /sys/class/pwm/pwmchip*/pwm<ch> path for a hardware PWM pin, or None."""
     ch = HW_PWM_CHANNEL_BY_PIN.get(int(bcm_pin))
@@ -26,7 +40,7 @@ def _find_hw_pwm_channel(bcm_pin: int) -> Path | None:
     pwm_root = Path("/sys/class/pwm")
     if not pwm_root.is_dir():
         return None
-    for chip in sorted(pwm_root.glob("pwmchip*")):
+    for chip in sorted(pwm_root.glob("pwmchip*"), key=_pwm_chip_sort_key):
         try:
             npwm = int((chip / "npwm").read_text(encoding="utf-8").strip())
         except Exception:
@@ -34,17 +48,18 @@ def _find_hw_pwm_channel(bcm_pin: int) -> Path | None:
         if ch >= npwm:
             continue
         chan_dir = chip / f"pwm{ch}"
+        if _pwm_channel_writable(chan_dir):
+            return chan_dir
         if not chan_dir.exists():
             try:
                 (chip / "export").write_text(f"{ch}\n", encoding="utf-8")
             except OSError:
                 continue
-            for _ in range(20):
-                if (chan_dir / "duty_cycle").exists():
-                    break
-                time.sleep(0.025)
-        if (chan_dir / "duty_cycle").exists() and os.access(chan_dir / "duty_cycle", os.W_OK):
-            return chan_dir
+        # Wait for both sysfs creation and udev (99-pwm.rules) group write permissions.
+        for _ in range(40):
+            if _pwm_channel_writable(chan_dir):
+                return chan_dir
+            time.sleep(0.025)
     return None
 
 
@@ -93,14 +108,27 @@ def _run_servo_steps_hw(chan_dir: Path, scfg: dict, steps: list[tuple[float, flo
 def _make_servo(scfg: dict):
     from gpiozero import AngularServo
 
+    pin_factory = None
+    backend_name = "default-sw-pwm"
+    try:
+        from gpiozero.pins.pigpio import PiGPIOFactory
+
+        pin_factory = PiGPIOFactory()
+        backend_name = "pigpio"
+    except Exception:
+        pass
+
+    pin = int(scfg["bcm_pin"])
+    print(f"[SERVO] WARN: HW PWM sysfs unavailable for GPIO {pin}; falling back to gpiozero ({backend_name}).", flush=True)
     return AngularServo(
-        int(scfg["bcm_pin"]),
+        pin,
         initial_angle=None,
         min_angle=0,
         max_angle=180,
         min_pulse_width=float(scfg.get("min_pulse_width_s", 0.0006)),
         max_pulse_width=float(scfg.get("max_pulse_width_s", 0.0024)),
         frame_width=float(scfg.get("frame_width_s", 0.020)),
+        pin_factory=pin_factory,
     )
 
 
@@ -253,9 +281,11 @@ def extract_pan_features(crop_bgr: np.ndarray, size: int, grad_thresh: float = 1
     }
 
 
-def to_thumb_zm_and_edge(crop_bgr: np.ndarray, size: int) -> tuple[np.ndarray, float]:
-    feats = extract_pan_features(crop_bgr, size)
-    return feats["zm"], float(feats["edge"])  # type: ignore[return-value]
+def empty_edge_cap(empty_max_edge: float, ref_feats: dict[str, np.ndarray | float] | None = None) -> float:
+    """Allow minor reference pan edge offsets consistent with capture_empty_baseline()."""
+    if ref_feats is not None:
+        return max(float(empty_max_edge), float(ref_feats["edge"]) + 0.010)
+    return float(empty_max_edge)
 
 
 def diff_ratio(a: np.ndarray, b: np.ndarray, pixel_thresh: float) -> float:
@@ -336,7 +366,8 @@ def build_preprocess(model_cfg: dict):
     ])
 
 
-def classify_crops(model, preprocess, crops: list[np.ndarray], classes: list[str], use_tta: bool = False):
+def classify_with_raw_logits(model, preprocess, crops: list[np.ndarray], classes: list[str], use_tta: bool = False):
+    """Run raw-logit model across crops (with optional 4-angle TTA) and return probs + mean logits."""
     t0 = time.perf_counter()
     logits_sum = np.zeros(len(classes), dtype=np.float64)
     n_views = 0
@@ -360,10 +391,76 @@ def classify_crops(model, preprocess, crops: list[np.ndarray], classes: list[str
     probs = exps / exps.sum()
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     order = np.argsort(-probs)
-    top1_idx, top2_idx = int(order[0]), int(order[1])
+    top1_idx = int(order[0])
+    top2_idx = int(order[1]) if len(order) > 1 else top1_idx
     top1_prob = float(probs[top1_idx])
-    margin = float(probs[top1_idx] - probs[top2_idx])
-    return classes[top1_idx], top1_prob, margin, probs, elapsed_ms
+    margin = float(probs[top1_idx] - probs[top2_idx]) if len(order) > 1 else top1_prob
+    return classes[top1_idx], top1_prob, margin, probs, mean_logits, elapsed_ms
+
+
+def classify_crops(model, preprocess, crops: list[np.ndarray], classes: list[str], use_tta: bool = False):
+    label, top1_prob, margin, probs, _, elapsed_ms = classify_with_raw_logits(
+        model, preprocess, crops, classes, use_tta=use_tta
+    )
+    return label, top1_prob, margin, probs, elapsed_ms
+
+
+def evaluate_ood_gate(
+    raw_logits: np.ndarray,
+    probs: np.ndarray,
+    cfg: dict,
+) -> dict:
+    """Compute post-hoc free energy and check OOD / uncertainty thresholds from config."""
+    m_cfg = cfg.get("model") or {}
+    ood_cfg = m_cfg.get("ood") or {}
+    t = max(float(ood_cfg.get("temperature", 1.0)), 1e-4)
+    scaled = raw_logits / t
+    m = float(np.max(scaled))
+    energy = float(-t * (m + np.log(np.exp(scaled - m).sum())))
+
+    order = np.argsort(-probs)
+    top1_prob = float(probs[int(order[0])])
+    margin = float(probs[int(order[0])] - probs[int(order[1])]) if len(probs) > 1 else top1_prob
+
+    if not bool(ood_cfg.get("enabled", False)):
+        if "confidence_threshold" in m_cfg or "margin_threshold" in m_cfg:
+            min_conf = float(m_cfg.get("confidence_threshold", 0.50))
+            min_margin = float(m_cfg.get("margin_threshold", 0.15))
+            is_uncertain = top1_prob < min_conf or margin < min_margin
+            return {
+                "enabled": False,
+                "is_ood": False,
+                "is_uncertain": bool(is_uncertain),
+                "ood_score": round(energy, 4),
+                "reason": "low_conf_or_margin" if is_uncertain else "ood_disabled",
+                "action": "sort_and_flag",
+                "uncertain_action": "hold_and_notify",
+            }
+        return {
+            "enabled": False,
+            "is_ood": False,
+            "is_uncertain": False,
+            "ood_score": round(energy, 4),
+            "reason": "ood_disabled",
+            "action": "sort_and_flag",
+            "uncertain_action": "sort_and_flag",
+        }
+
+    e_thresh = ood_cfg.get("energy_threshold")
+    min_conf = float(ood_cfg.get("min_confidence", m_cfg.get("confidence_threshold", 0.55)))
+    min_margin = float(ood_cfg.get("min_margin", m_cfg.get("margin_threshold", 0.15)))
+    is_ood = e_thresh is not None and energy > float(e_thresh)
+    is_uncertain = (not is_ood) and (top1_prob < min_conf or margin < min_margin)
+    reason = "energy_ood" if is_ood else ("low_conf_or_margin" if is_uncertain else "confident_id")
+    return {
+        "enabled": True,
+        "is_ood": bool(is_ood),
+        "is_uncertain": bool(is_uncertain),
+        "ood_score": round(energy, 4),
+        "reason": reason,
+        "action": str(ood_cfg.get("action", "hold_and_notify")),
+        "uncertain_action": str(ood_cfg.get("uncertain_action", "hold_and_notify")),
+    }
 
 
 def save_snapshot(crop_bgr: np.ndarray, label: str, conf: float) -> Path:
@@ -391,7 +488,7 @@ def capture_empty_baseline(
     prev_feats = extract_pan_features(grab_pan_crop(cap, cam_cfg, flush=2), thumb_sz, grad_thresh=grad_thresh)
     still_since = None
     last_msg = 0.0
-    max_ref_edge = max(empty_max_edge, float(ref_feats["edge"]) + 0.010) if ref_feats is not None else empty_max_edge
+    edge_cap = empty_edge_cap(empty_max_edge, ref_feats)
 
     while True:
         crop = grab_pan_crop(cap, cam_cfg, flush=0)
@@ -403,7 +500,7 @@ def capture_empty_baseline(
         ref_struct = diff_ratio(curr["dog"], ref_feats["dog"], dog_thresh) if ref_feats is not None else 0.0  # type: ignore[arg-type]
         matches_ref = ref_feats is None or ref_struct <= ref_dog_max
 
-        if edge_val <= max_ref_edge and mot <= motion_thresh and matches_ref:
+        if edge_val <= edge_cap and mot <= motion_thresh and matches_ref:
             if still_since is None:
                 still_since = time.monotonic()
             elif time.monotonic() - still_since >= 0.5:
@@ -439,8 +536,6 @@ def run_auto_loop(cap, model, preprocess, cfg: dict, dry_run: bool, save_logs: b
     period_s = 1.0 / float(t_cfg.get("loop_hz", 12.0))
     post_wait_s = float(t_cfg.get("post_sort_wait_s", 0.8))
 
-    conf_thresh = float(m_cfg.get("confidence_threshold", 0.50))
-    margin_thresh = float(m_cfg.get("margin_threshold", 0.15))
     vote_frames = int(m_cfg.get("vote_frames", 2))
     use_tta = bool(m_cfg.get("use_tta", False))
 
@@ -478,6 +573,7 @@ def run_auto_loop(cap, model, preprocess, cfg: dict, dry_run: bool, save_logs: b
                 )
                 last_dbg = time.monotonic()
 
+        edge_cap = empty_edge_cap(empty_max_edge, ref_feats)
         if state == "IDLE":
             if is_present:
                 state = "SETTLING"
@@ -486,7 +582,7 @@ def run_auto_loop(cap, model, preprocess, cfg: dict, dry_run: bool, save_logs: b
                     f"[DETECT] Object entered (fg={fg_ratio:.3f}, struct={struct_ratio:.3f}, chroma={chroma_ratio:.3f}, dedge={edge_delta:+.4f}); waiting to settle...",
                     flush=True,
                 )
-            elif fg_ratio < 0.012 and struct_ratio < 0.006 and chroma_ratio < 0.010 and mot_ratio < motion_thresh and float(curr["edge"]) <= empty_max_edge:
+            elif fg_ratio < 0.012 and struct_ratio < 0.006 and chroma_ratio < 0.010 and mot_ratio < motion_thresh and float(curr["edge"]) <= edge_cap:
                 for key in ("zm", "dog", "ab"):
                     bg[key] = 0.98 * bg[key] + 0.02 * curr[key]  # type: ignore[operator]
                 bg["edge"] = 0.98 * float(bg["edge"]) + 0.02 * float(curr["edge"])
@@ -509,14 +605,26 @@ def run_auto_loop(cap, model, preprocess, cfg: dict, dry_run: bool, save_logs: b
                         )
                     else:
                         crops = [crop] + [grab_pan_crop(cap, cam_cfg, flush=0) for _ in range(vote_frames - 1)]
-                        label, prob, margin, probs, inf_ms = classify_crops(model, preprocess, crops, classes, use_tta=use_tta)
+                        label, prob, margin, probs, raw_logits, inf_ms = classify_with_raw_logits(
+                            model, preprocess, crops, classes, use_tta=use_tta
+                        )
+                        ood_res = evaluate_ood_gate(raw_logits, probs, cfg)
+                        ood_tag = " [OOD]" if ood_res["is_ood"] else (" [UNCERTAIN]" if ood_res["is_uncertain"] else "")
                         prob_str = ", ".join(f"{c}:{p*100:.1f}%" for c, p in zip(classes, probs))
                         print(
-                            f"[CLASSIFY] pred={label} ({prob*100:.1f}%, margin={margin*100:.1f}%, {inf_ms:.0f}ms) | {prob_str}",
+                            f"[CLASSIFY] pred={label} ({prob*100:.1f}%, margin={margin*100:.1f}%, E={ood_res['ood_score']:.2f}{ood_tag}, {inf_ms:.0f}ms) | {prob_str}",
                             flush=True,
                         )
 
-                        if prob >= conf_thresh and margin >= margin_thresh:
+                        hold_ood = bool(ood_res["is_ood"] and ood_res["action"] == "hold_and_notify")
+                        hold_uncertain = bool(
+                            ood_res["is_uncertain"] and ood_res.get("uncertain_action", "hold_and_notify") == "hold_and_notify"
+                        )
+                        if hold_ood or hold_uncertain:
+                            tag = "OOD_HOLD" if hold_ood else "UNCERTAIN_HOLD"
+                            print(f"[{tag}] Item held on pan ({ood_res['reason']}). Remove manually.", flush=True)
+                            state = "WAIT_CLEAR"
+                        else:
                             if save_logs:
                                 saved = save_snapshot(crops[0], label, prob)
                                 print(f"[LOG] Saved {saved}", flush=True)
@@ -533,28 +641,25 @@ def run_auto_loop(cap, model, preprocess, cfg: dict, dry_run: bool, save_logs: b
                                 print("[READY] Pan cleared & re-baselined. Waiting for next item...", flush=True)
                             else:
                                 state = "WAIT_CLEAR"
-                        else:
-                            print(
-                                f"[SKIP] Low confidence/margin (need >= {conf_thresh*100:.0f}% & margin >= {margin_thresh*100:.0f}%). Waiting for item change.",
-                                flush=True,
-                            )
-                            state = "WAIT_CLEAR"
                         still_since = None
                         clear_since = None
             else:
                 still_since = None
 
         elif state == "WAIT_CLEAR":
+            ref_ok = ref_feats is None or diff_ratio(curr["dog"], ref_feats["dog"], dog_thresh) <= empty_max_ref_dog  # type: ignore[arg-type]
             if not is_present and fg_ratio < exit_ratio and mot_ratio <= motion_thresh:
                 state = "IDLE"
                 still_since = None
                 clear_since = None
                 print("[READY] Pan cleared. Waiting for next item...", flush=True)
-            elif not is_present and float(curr["edge"]) <= empty_max_edge and mot_ratio <= motion_thresh:
+            elif not is_present and float(curr["edge"]) <= edge_cap and ref_ok and mot_ratio <= motion_thresh:
                 if clear_since is None:
                     clear_since = time.monotonic()
                 elif time.monotonic() - clear_since >= 0.5:
                     bg = curr
+                    if not dry_run and ref_feats is not None:
+                        ref_feats = curr
                     state = "IDLE"
                     still_since = None
                     clear_since = None
@@ -581,15 +686,25 @@ def run_manual_loop(cap, model, preprocess, cfg: dict, dry_run: bool, save_logs:
         crops = [grab_pan_crop(cap, cam_cfg, flush=3)] + [
             grab_pan_crop(cap, cam_cfg, flush=0) for _ in range(vote_frames - 1)
         ]
-        label, prob, margin, probs, inf_ms = classify_crops(
+        label, prob, margin, probs, raw_logits, inf_ms = classify_with_raw_logits(
             model, preprocess, crops, classes, use_tta=bool(m_cfg.get("use_tta", False))
         )
+        ood_res = evaluate_ood_gate(raw_logits, probs, cfg)
+        ood_tag = " [OOD]" if ood_res["is_ood"] else (" [UNCERTAIN]" if ood_res["is_uncertain"] else "")
         prob_str = ", ".join(f"{c}:{p*100:.1f}%" for c, p in zip(classes, probs))
-        print(f"[CLASSIFY] pred={label} ({prob*100:.1f}%, margin={margin*100:.1f}%, {inf_ms:.0f}ms) | {prob_str}")
+        print(f"[CLASSIFY] pred={label} ({prob*100:.1f}%, margin={margin*100:.1f}%, E={ood_res['ood_score']:.2f}{ood_tag}, {inf_ms:.0f}ms) | {prob_str}")
         if save_logs:
-            saved = save_snapshot(crops[0], label, prob)
+            saved = save_snapshot(crops[0], "unknown" if ood_res["is_ood"] else label, prob)
             print(f"[LOG] Saved {saved}")
-        actuate_bin(label, cfg, dry_run=dry_run)
+        hold_ood = bool(ood_res["is_ood"] and ood_res["action"] == "hold_and_notify")
+        hold_uncertain = bool(
+            ood_res["is_uncertain"] and ood_res.get("uncertain_action", "hold_and_notify") == "hold_and_notify"
+        )
+        if hold_ood or hold_uncertain:
+            tag = "OOD_HOLD" if hold_ood else "UNCERTAIN_HOLD"
+            print(f"[{tag}] Item held on pan ({ood_res['reason']}); skipping servo actuation.")
+        else:
+            actuate_bin(label, cfg, dry_run=dry_run)
 
 
 def main():

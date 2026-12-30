@@ -19,7 +19,6 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from PIL import Image
 
 THIS_DIR = Path(__file__).resolve().parent
 if str(THIS_DIR) not in sys.path:
@@ -31,7 +30,10 @@ from sort_trash import (  # noqa: E402
     build_preprocess,
     capture_empty_baseline,
     center_all_servos,
+    classify_with_raw_logits,
     diff_ratio,
+    empty_edge_cap,
+    evaluate_ood_gate,
     evaluate_pan_presence,
     extract_pan_features,
     grab_pan_crop,
@@ -432,83 +434,6 @@ def sync_pending_uploads(api_url: str, queue_dir: Path, timeout_s: float = 5.0) 
     return sent
 
 
-def classify_with_raw_logits(model, preprocess, crops: list[np.ndarray], classes: list[str], use_tta: bool = False):
-    """Run raw-logit model across crops (with optional 4-angle TTA) and derive softmax confidence."""
-    import torch
-
-    t0 = time.perf_counter()
-    logits_sum = np.zeros(len(classes), dtype=np.float64)
-    n_views = 0
-    with torch.no_grad():
-        for crop_bgr in crops:
-            rgb = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB)
-            pil_im = Image.fromarray(rgb)
-            views = [pil_im] if not use_tta else [
-                pil_im,
-                pil_im.rotate(90),
-                pil_im.rotate(180),
-                pil_im.rotate(270),
-            ]
-            batch = torch.stack([preprocess(v) for v in views])
-            logits_np = model(batch).cpu().numpy()
-            logits_sum += logits_np.sum(axis=0)
-            n_views += len(views)
-
-    mean_logits = logits_sum / max(n_views, 1)
-    exps = np.exp(mean_logits - mean_logits.max())
-    probs = exps / exps.sum()
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    order = np.argsort(-probs)
-    top1_idx, top2_idx = int(order[0]), int(order[1])
-    top1_prob = float(probs[top1_idx])
-    margin = float(probs[top1_idx] - probs[top2_idx])
-    return classes[top1_idx], top1_prob, margin, probs, mean_logits, elapsed_ms
-
-
-def evaluate_ood_gate(
-    raw_logits: np.ndarray,
-    probs: np.ndarray,
-    cfg: dict,
-) -> dict:
-    """Compute post-hoc free energy and check OOD / uncertainty thresholds from config."""
-    ood_cfg = cfg.get("model", {}).get("ood") or {}
-    t = max(float(ood_cfg.get("temperature", 1.0)), 1e-4)
-    scaled = raw_logits / t
-    m = float(np.max(scaled))
-    energy = float(-t * (m + np.log(np.exp(scaled - m).sum())))
-
-    order = np.argsort(-probs)
-    top1_prob = float(probs[int(order[0])])
-    margin = float(probs[int(order[0])] - probs[int(order[1])]) if len(probs) > 1 else top1_prob
-
-    if not bool(ood_cfg.get("enabled", False)):
-        return {
-            "enabled": False,
-            "is_ood": False,
-            "is_uncertain": False,
-            "ood_score": round(energy, 4),
-            "reason": "ood_disabled",
-            "action": "sort_and_flag",
-            "uncertain_action": "sort_and_flag",
-        }
-
-    e_thresh = ood_cfg.get("energy_threshold")
-    min_conf = float(ood_cfg.get("min_confidence", 0.55))
-    min_margin = float(ood_cfg.get("min_margin", 0.15))
-    is_ood = e_thresh is not None and energy > float(e_thresh)
-    is_uncertain = (not is_ood) and (top1_prob < min_conf or margin < min_margin)
-    reason = "energy_ood" if is_ood else ("low_conf_or_margin" if is_uncertain else "confident_id")
-    return {
-        "enabled": True,
-        "is_ood": bool(is_ood),
-        "is_uncertain": bool(is_uncertain),
-        "ood_score": round(energy, 4),
-        "reason": reason,
-        "action": str(ood_cfg.get("action", "hold_and_notify")),
-        "uncertain_action": str(ood_cfg.get("uncertain_action", "hold_and_notify")),
-    }
-
-
 def process_and_upload(
     crops: list[np.ndarray],
     cfg: dict,
@@ -749,6 +674,7 @@ def run_capture_auto(
             "mot": round(float(mot_ratio), 3),
         }
 
+        edge_cap = empty_edge_cap(empty_max_edge, ref_feats)
         if state == "IDLE":
             if is_present:
                 state = "SETTLING"
@@ -760,7 +686,7 @@ def run_capture_auto(
                 if reporter is not None:
                     reporter.report("SETTLING", "Item detected — waiting for it to settle...", live_metrics, force=True)
             else:
-                if fg_ratio < 0.012 and struct_ratio < 0.006 and chroma_ratio < 0.010 and mot_ratio < motion_thresh and float(curr["edge"]) <= empty_max_edge:
+                if fg_ratio < 0.012 and struct_ratio < 0.006 and chroma_ratio < 0.010 and mot_ratio < motion_thresh and float(curr["edge"]) <= edge_cap:
                     for key in ("zm", "dog", "ab"):
                         bg[key] = 0.98 * bg[key] + 0.02 * curr[key]  # type: ignore[operator]
                     bg["edge"] = 0.98 * float(bg["edge"]) + 0.02 * float(curr["edge"])
@@ -847,7 +773,7 @@ def run_capture_auto(
                 print("[READY] Pan cleared. Waiting for next item...", flush=True)
                 if reporter is not None:
                     reporter.report("IDLE_READY", "Pan cleared — ready for next item", live_metrics, force=True)
-            elif float(curr["edge"]) <= empty_max_edge and ref_ok and mot_ratio <= motion_thresh:
+            elif float(curr["edge"]) <= edge_cap and ref_ok and mot_ratio <= motion_thresh:
                 if clear_since is None:
                     clear_since = time.monotonic()
                 elif time.monotonic() - clear_since >= 0.5:
